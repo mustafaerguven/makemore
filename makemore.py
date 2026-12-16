@@ -31,6 +31,10 @@ from torch.utils.tensorboard import SummaryWriter
 
 @dataclass
 class ModelConfig:
+    """
+    Tüm modellerin paylaştığı hiperparametreleri (block_size, vocab_size,
+    n_layer, n_embd, n_embd2, n_head) tutan yapılandırma (dataclass) sınıfı.
+    """
     block_size: int = None # girdi tam sayı dizilerinin uzunluğu
     vocab_size: int = None # girdi tam sayıları [0 .. vocab_size - 1] aralığındadır
     # aşağıdaki parametreler her modelin boyutunu biraz farklı şekillerde kontrol eder
@@ -91,7 +95,10 @@ class CausalSelfAttention(nn.Module):
         return y
 
 class Block(nn.Module):
-    """ mütevazı bir Transformer bloğu """
+    """
+    Tek bir Transformer katmanı: LayerNorm -> CausalSelfAttention -> artık bağlantı (residual)
+    ve ardından LayerNorm -> iki katmanlı MLP (NewGELU aktivasyonlu) -> artık bağlantı adımlarından oluşur.
+    """
 
     def __init__(self, config):
         super().__init__()
@@ -112,7 +119,11 @@ class Block(nn.Module):
         return x
 
 class Transformer(nn.Module):
-    """ Transformer Dil Modeli, tam olarak GPT-2'de görüldüğü gibi """
+    """
+    Tam GPT-2 tarzı Transformer Dil Modeli.
+    Token gömme (wte), konum gömme (wpe), ardışık Block katmanları (h),
+    son LayerNorm (ln_f) ve çıktı projeksiyonundan (lm_head) oluşur.
+    """
 
     def __init__(self, config):
         super().__init__()
@@ -184,7 +195,10 @@ class CausalBoW(nn.Module):
         return y
 
 class BoWBlock(nn.Module):
-    """ BoW özelliklerini toplar ve bir MLP ekler """
+    """
+    CausalBoW çıktısını artık bağlantıyla (residual) ekler ve
+    ardından tanh aktivasyonlu bir MLP bloğundan geçirir.
+    """
 
     def __init__(self, config):
         super().__init__()
@@ -302,6 +316,12 @@ class GRUCell(nn.Module):
         return ht
 
 class RNN(nn.Module):
+    """
+    Yinelemeli Sinir Ağı dil modeli.
+    cell_type parametresine göre RNNCell veya GRUCell kullanır;
+    dizi boyunca adım adım ilerleyerek gizli durumları üretir ve
+    lm_head ile sonraki karakter logitlerini çıkarır.
+    """
 
     def __init__(self, config, cell_type):
         super().__init__()
@@ -505,6 +525,12 @@ def evaluate(model, dataset, batch_size=50, max_batches=None):
 # kelime üreten eğitim ve test Veri Setlerini (Datasets) oluşturmak için yardımcı fonksiyonlar
 
 class CharDataset(Dataset):
+    """
+    Karakter tabanlı kelimeler için PyTorch Dataset alt sınıfı.
+    Kelimeleri karakter indekslerine dönüştürür (encode/decode), başlangıç ve
+    bitiş için 0 indeksini kullanır ve eğitim için girdi (x) ile kayıp
+    maskelemeli hedef (y, dolgu yerleri -1) tensörlerini üretir.
+    """
 
     def __init__(self, words, chars, max_word_length):
         self.words = words
