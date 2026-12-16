@@ -35,13 +35,13 @@ class ModelConfig:
     Tüm modellerin paylaştığı hiperparametreleri (block_size, vocab_size,
     n_layer, n_embd, n_embd2, n_head) tutan yapılandırma (dataclass) sınıfı.
     """
-    block_size: int = None # girdi tam sayı dizilerinin uzunluğu
-    vocab_size: int = None # girdi tam sayıları [0 .. vocab_size - 1] aralığındadır
+    block_size: int = None # modelin tek seferde işleyebileceği maksimum girdi dizi uzunluğu (bağlam penceresi); veri setinden belirlenir
+    vocab_size: int = None # sözlükteki benzersiz token sayısı; girdi tam sayıları [0 .. vocab_size - 1] aralığındadır ve katman boyutlarını belirler
     # aşağıdaki parametreler her modelin boyutunu biraz farklı şekillerde kontrol eder
-    n_layer: int = 4
-    n_embd: int = 64
-    n_embd2: int = 64
-    n_head: int = 4
+    n_layer: int = 4 # modeldeki ardışık katman/blok sayısı; derinliği ve öğrenme kapasitesini kontrol eder
+    n_embd: int = 64 # her tokenin temsil edildiği ana gömme (embedding) vektörünün boyutu
+    n_embd2: int = 64 # MLP, RNN/GRU veya BoW gibi modellerdeki ikincil gizli katman/durum kanal boyutu
+    n_head: int = 4 # çok başlıklı dikkat (multi-head attention) mekanizmasındaki paralel dikkat başlığı sayısı
 
 # -----------------------------------------------------------------------------
 # Transformer Dil Modeli (*tam olarak* GPT-2'de kullanıldığı gibi)
@@ -64,30 +64,30 @@ class CausalSelfAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
         assert config.n_embd % config.n_head == 0
-        # tüm başlıklar (heads) için key, query, value projeksiyonları, ancak toplu (batch) halde
-        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd)
+        # tüm başlıklar (heads) için key, query, value projeksiyonları, ancak verimlilik için tek katmanda toplu (batch) halde
+        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd) # girdiyi Q, K, V vektörlerine (3 * n_embd) dönüştüren doğrusal projeksiyon katmanı
         # çıktı projeksiyonu
-        self.c_proj = nn.Linear(config.n_embd, config.n_embd)
+        self.c_proj = nn.Linear(config.n_embd, config.n_embd) # birleştirilmiş dikkat başlıklarını tekrar n_embd uzayına yansıtan çıkış katmanı
         # dikkatin girdi dizisinde yalnızca sol tarafa uygulanmasını sağlayan nedensel (causal) maske
         self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
-                                     .view(1, 1, config.block_size, config.block_size))
-        self.n_head = config.n_head
-        self.n_embd = config.n_embd
+                                     .view(1, 1, config.block_size, config.block_size)) # gelecekteki tokenlara bakmayı engelleyen alt üçgensel maske (eğitilebilir parametre olmadığı için buffer)
+        self.n_head = config.n_head # ileri beslemede tensörleri başlıklara bölmek için saklanan başlık sayısı
+        self.n_embd = config.n_embd # ileri beslemede Q/K/V ayrımı ve başlık birleştirme için saklanan gömme boyutu
 
     def forward(self, x):
-        B, T, C = x.size() # yığın boyutu (batch size), dizi uzunluğu, gömme boyutu (embedding dimensionality / n_embd)
+        B, T, C = x.size() # B: yığın boyutu (batch size), T: dizi uzunluğu (time), C: gömme kanalı boyutu (n_embd)
 
         # batch'teki tüm başlıklar için query, key, values hesapla ve başlık boyutunu batch boyutuna doğru öne taşı
-        q, k ,v  = self.c_attn(x).split(self.n_embd, dim=2)
+        q, k ,v  = self.c_attn(x).split(self.n_embd, dim=2) # c_attn çıktısından bölünen sorgu (q), anahtar (k) ve değer (v) tensörleri
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
 
         # nedensel öz-dikkat (causal self-attention); Öz-dikkat: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
-        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1))) # her tokenin önceki tokenlara odaklanma ağırlıklarını tutan ölçeklenmiş dikkat matrisi
         att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
         att = F.softmax(att, dim=-1)
-        y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
+        y = att @ v # dikkat ağırlıklarıyla harmanlanmış değer vektörleri: (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
         y = y.transpose(1, 2).contiguous().view(B, T, C) # tüm başlık çıktılarını yan yana yeniden birleştir
 
         # çıktı projeksiyonu
@@ -102,16 +102,16 @@ class Block(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        self.ln_1 = nn.LayerNorm(config.n_embd)
-        self.attn = CausalSelfAttention(config)
-        self.ln_2 = nn.LayerNorm(config.n_embd)
-        self.mlp = nn.ModuleDict(dict(
-            c_fc    = nn.Linear(config.n_embd, 4 * config.n_embd),
-            c_proj  = nn.Linear(4 * config.n_embd, config.n_embd),
-            act     = NewGELU(),
+        self.ln_1 = nn.LayerNorm(config.n_embd) # öz-dikkat öncesi girdiyi normalize ederek eğitimi kararlı kılan ilk LayerNorm katmanı
+        self.attn = CausalSelfAttention(config) # tokenlar arası bağlamsal ilişkileri hesaplayan nedensel öz-dikkat modülü
+        self.ln_2 = nn.LayerNorm(config.n_embd) # MLP öncesi uygulanan ikinci LayerNorm katmanı
+        self.mlp = nn.ModuleDict(dict( # her tokeni bağımsız işleyen iki katmanlı ileri beslemeli ağ (4x genişletme, GELU, geri projeksiyon)
+            c_fc    = nn.Linear(config.n_embd, 4 * config.n_embd), # özellik boyutunu 4 katına çıkaran gizli katman
+            c_proj  = nn.Linear(4 * config.n_embd, config.n_embd), # genişletilmiş temsili tekrar n_embd boyutuna indiren çıkış katmanı
+            act     = NewGELU(), # doğrusal olmayan aktivasyon fonksiyonu
         ))
-        m = self.mlp
-        self.mlpf = lambda x: m.c_proj(m.act(m.c_fc(x))) # MLP ileri besleme (forward)
+        m = self.mlp # self.mlp sözlüğüne kısa erişim sağlamak için tanımlanan geçici referans
+        self.mlpf = lambda x: m.c_proj(m.act(m.c_fc(x))) # MLP ileri besleme (forward) adımlarını tek çağrıda birleştiren yardımcı fonksiyon
 
     def forward(self, x):
         x = x + self.attn(self.ln_1(x))
@@ -127,40 +127,40 @@ class Transformer(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        self.block_size = config.block_size
+        self.block_size = config.block_size # ileri beslemede gelen dizinin maksimum bağlam uzunluğunu aşmadığını doğrulamak için saklanır
 
-        self.transformer = nn.ModuleDict(dict(
-            wte = nn.Embedding(config.vocab_size, config.n_embd),
-            wpe = nn.Embedding(config.block_size, config.n_embd),
-            h = nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
-            ln_f = nn.LayerNorm(config.n_embd),
+        self.transformer = nn.ModuleDict(dict( # GPT-2 gövde bileşenlerini (gömmeler, bloklar ve son normalizasyon) gruplayan modül sözlüğü
+            wte = nn.Embedding(config.vocab_size, config.n_embd), # token indekslerini n_embd boyutlu vektörlere çeviren token gömme tablosu
+            wpe = nn.Embedding(config.block_size, config.n_embd), # dizi içindeki her konuma (0..block_size-1) özgü vektör atayan konum gömme tablosu
+            h = nn.ModuleList([Block(config) for _ in range(config.n_layer)]), # ardışık n_layer adet Transformer bloğu listesi
+            ln_f = nn.LayerNorm(config.n_embd), # son blok çıkışını normalize eden katman
         ))
-        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False) # gizli temsilleri sözlük boyutundaki sonraki token logitlerine çeviren çıkış katmanı
 
         # parametre sayısını raporla (lm_head içindeki kod çözücü parametrelerini saymadığımıza dikkat edin)
-        n_params = sum(p.numel() for p in self.transformer.parameters())
+        n_params = sum(p.numel() for p in self.transformer.parameters()) # model gövdesindeki toplam eğitilebilir parametre sayısı (milyon cinsinden raporlamak için)
         print("parametre sayısı: %.2fM" % (n_params/1e6,))
 
     def get_block_size(self):
         return self.block_size
 
     def forward(self, idx, targets=None):
-        device = idx.device
-        b, t = idx.size()
+        device = idx.device # girdi tensörünün bulunduğu donanım (CPU/GPU); yeni tensörleri aynı cihazda oluşturmak için alınır
+        b, t = idx.size() # b: batch (yığın) boyutu, t: mevcut girdi dizisinin uzunluğu
         assert t <= self.block_size, f"{t} uzunluğundaki dizi işlenemiyor, blok boyutu yalnızca {self.block_size}"
-        pos = torch.arange(0, t, dtype=torch.long, device=device).unsqueeze(0) # şekil (1, t)
+        pos = torch.arange(0, t, dtype=torch.long, device=device).unsqueeze(0) # konum gömmesi için 0..t-1 indekslerini tutan (1, t) tensörü
 
         # GPT modelinin kendisini ileri besle (forward)
         tok_emb = self.transformer.wte(idx) # (b, t, n_embd) şeklinde token gömmeleri (embeddings)
         pos_emb = self.transformer.wpe(pos) # (1, t, n_embd) şeklinde konum gömmeleri
-        x = tok_emb + pos_emb
+        x = tok_emb + pos_emb # token ve konum bilgilerini birleştirerek Transformer bloklarına giren başlangıç temsili
         for block in self.transformer.h:
             x = block(x)
         x = self.transformer.ln_f(x)
-        logits = self.lm_head(x)
+        logits = self.lm_head(x) # her konum için bir sonraki tokenin ham (softmax öncesi) olasılık skorları
 
         # eğer hedefler (targets) verilmişse kaybı (loss) da hesapla
-        loss = None
+        loss = None # hedefler verilmediğinde (ör. metin üretimi) kayıp hesaplanmadığı için varsayılan None değeri
         if targets is not None:
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
 
@@ -179,18 +179,18 @@ class CausalBoW(nn.Module):
         super().__init__()
 
         # vektörleri maskelemek ve otoregresif özelliği korumak için kullanılır
-        self.block_size = config.block_size
+        self.block_size = config.block_size # modelin işleyebileceği maksimum bağlam uzunluğunu saklar
         self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
-                            .view(1, config.block_size, config.block_size))
+                            .view(1, config.block_size, config.block_size)) # yalnızca geçmiş ve mevcut tokenların ortalamaya katılmasını sağlayan alt üçgensel maske
 
     def forward(self, x):
-        B, T, C = x.size() # yığın boyutu, dizi uzunluğu, n_embd
+        B, T, C = x.size() # B: yığın boyutu, T: dizi uzunluğu, C: gömme boyutu (n_embd)
 
         # önceki tüm token özelliklerinin ağırlıklı ortalamasını al
-        att = torch.zeros((B, T, T), device=x.device)
+        att = torch.zeros((B, T, T), device=x.device) # tüm geçmiş tokenlara eşit ağırlık vermek için sıfırlarla başlatılan ortalama matrisi
         att = att.masked_fill(self.bias[:,:T,:T] == 0, float('-inf'))
         att = F.softmax(att, dim=-1)
-        y = att @ x # (B, T, T) x (B, T, C) -> (B, T, C)
+        y = att @ x # önceki token gömmelerinin ortalamasından oluşan (B, T, C) çıktı tensörü
 
         return y
 
@@ -204,14 +204,14 @@ class BoWBlock(nn.Module):
         super().__init__()
 
         # Nedensel BoW modülü
-        self.cbow = CausalBoW(config)
+        self.cbow = CausalBoW(config) # önceki token gömmelerinin nedensel ortalamasını alan modül
         # MLP birleştiricisi
-        self.mlp = nn.ModuleDict(dict(
-            c_fc    = nn.Linear(config.n_embd, config.n_embd2),
-            c_proj  = nn.Linear(config.n_embd2, config.n_embd),
+        self.mlp = nn.ModuleDict(dict( # ortalama alınmış bağlam vektörünü işleyen iki katmanlı ağ
+            c_fc    = nn.Linear(config.n_embd, config.n_embd2), # özellikleri ikincil gizli boyuta (n_embd2) dönüştüren katman
+            c_proj  = nn.Linear(config.n_embd2, config.n_embd), # çıktıyı tekrar n_embd boyutuna döndüren katman
         ))
-        m = self.mlp
-        self.mlpf = lambda x: m.c_proj(F.tanh(m.c_fc(x))) # MLP ileri besleme (forward)
+        m = self.mlp # self.mlp sözlüğüne kısa erişim sağlayan geçici referans
+        self.mlpf = lambda x: m.c_proj(F.tanh(m.c_fc(x))) # tanh aktivasyonlu MLP ileri besleme (forward) fonksiyonu
 
     def forward(self, x):
         x = x + self.cbow(x)
@@ -227,39 +227,39 @@ class BoW(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        self.block_size = config.block_size
-        self.vocab_size = config.vocab_size
+        self.block_size = config.block_size # maksimum girdi dizi uzunluğu sınırı
+        self.vocab_size = config.vocab_size # sözlükteki toplam benzersiz token sayısı
         # token gömmesi (embedding)
-        self.wte = nn.Embedding(config.vocab_size, config.n_embd)
+        self.wte = nn.Embedding(config.vocab_size, config.n_embd) # token indekslerini n_embd boyutlu vektörlere çeviren arama tablosu
         # konum gömmesi
-        self.wpe = nn.Embedding(config.block_size, config.n_embd)
+        self.wpe = nn.Embedding(config.block_size, config.n_embd) # her konum indeksi için vektör üreten konum gömme tablosu
         # bağlam bloğu
-        self.context_block = BoWBlock(config)
+        self.context_block = BoWBlock(config) # geçmiş tokenları ortalayıp MLP'den geçiren bağlam modülü
         # dil modeli başlığı kod çözücü (decoder) katmanı
-        self.lm_head = nn.Linear(config.n_embd, self.vocab_size)
+        self.lm_head = nn.Linear(config.n_embd, self.vocab_size) # bağlam temsilini sonraki token logitlerine çözen çıkış katmanı
 
     def get_block_size(self):
         return self.block_size
 
     def forward(self, idx, targets=None):
 
-        device = idx.device
-        b, t = idx.size()
+        device = idx.device # girdi tensörünün cihazı (CPU/GPU); konum tensörünü aynı cihazda oluşturmak için kullanılır
+        b, t = idx.size() # b: yığın boyutu, t: mevcut dizi uzunluğu
         assert t <= self.block_size, f"{t} uzunluğundaki dizi işlenemiyor, blok boyutu yalnızca {self.block_size}"
-        pos = torch.arange(0, t, dtype=torch.long, device=device).unsqueeze(0) # şekil (1, t)
+        pos = torch.arange(0, t, dtype=torch.long, device=device).unsqueeze(0) # 0..t-1 konum indekslerini tutan (1, t) tensörü
 
         # token ve konum gömme katmanlarını ileri besle
         tok_emb = self.wte(idx) # (b, t, n_embd) şeklinde token gömmeleri
         pos_emb = self.wpe(pos) # (1, t, n_embd) şeklinde konum gömmeleri
         # topla ve kod çözücü MLP'den geçir
-        x = tok_emb + pos_emb
+        x = tok_emb + pos_emb # token ve konum gömmelerinin toplamından oluşan başlangıç temsili
         # kelime torbası bağlam modülünü çalıştır
         x = self.context_block(x)
         # bir sonraki token olasılığına çöz (decode)
-        logits = self.lm_head(x)
+        logits = self.lm_head(x) # her konum için sonraki tokenin ham tahmin skorları
 
         # eğer hedefler (targets) verilmişse kaybı (loss) da hesapla
-        loss = None
+        loss = None # hedefler verilmediğinde kayıp hesaplanmadığı için varsayılan None
         if targets is not None:
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
 
@@ -282,11 +282,11 @@ class RNNCell(nn.Module):
     """
     def __init__(self, config):
         super().__init__()
-        self.xh_to_h = nn.Linear(config.n_embd + config.n_embd2, config.n_embd2)
+        self.xh_to_h = nn.Linear(config.n_embd + config.n_embd2, config.n_embd2) # girdi (n_embd) ile önceki gizli durumu (n_embd2) birleştirip yeni gizli duruma dönüştüren katman
 
     def forward(self, xt, hprev):
-        xh = torch.cat([xt, hprev], dim=1)
-        ht = F.tanh(self.xh_to_h(xh))
+        xh = torch.cat([xt, hprev], dim=1) # mevcut adım girdisi xt ile önceki gizli durum hprev'in kanal boyutunda birleşimi
+        ht = F.tanh(self.xh_to_h(xh)) # doğrusal dönüşüm ve tanh sonrası oluşan yeni zaman adımı gizli durumu
         return ht
 
 class GRUCell(nn.Module):
@@ -297,22 +297,22 @@ class GRUCell(nn.Module):
     def __init__(self, config):
         super().__init__()
         # girdi, unutma, çıktı, kapı (gate)
-        self.xh_to_z = nn.Linear(config.n_embd + config.n_embd2, config.n_embd2)
-        self.xh_to_r = nn.Linear(config.n_embd + config.n_embd2, config.n_embd2)
-        self.xh_to_hbar = nn.Linear(config.n_embd + config.n_embd2, config.n_embd2)
+        self.xh_to_z = nn.Linear(config.n_embd + config.n_embd2, config.n_embd2) # güncelleme/anahtar kapısı (z) katmanı; eski ve yeni durumun harmanlanma oranını belirler
+        self.xh_to_r = nn.Linear(config.n_embd + config.n_embd2, config.n_embd2) # sıfırlama kapısı (r) katmanı; önceki gizli durumun ne kadarının unutulacağını kontrol eder
+        self.xh_to_hbar = nn.Linear(config.n_embd + config.n_embd2, config.n_embd2) # aday yeni gizli durumu (hbar) hesaplayan doğrusal katman
 
     def forward(self, xt, hprev):
         # önce gizli durumun bazı kanallarını sıfırlamak için sıfırlama kapısını (reset gate) kullan
-        xh = torch.cat([xt, hprev], dim=1)
-        r = F.sigmoid(self.xh_to_r(xh))
-        hprev_reset = r * hprev
+        xh = torch.cat([xt, hprev], dim=1) # mevcut girdi xt ve önceki gizli durum hprev'in birleştirilmiş vektörü
+        r = F.sigmoid(self.xh_to_r(xh)) # [0, 1] aralığında sıfırlama kapısı aktivasyonu
+        hprev_reset = r * hprev # sıfırlama kapısıyla filtrelenmiş önceki gizli durum
         # aday yeni gizli durum hbar'ı hesapla
-        xhr = torch.cat([xt, hprev_reset], dim=1)
-        hbar = F.tanh(self.xh_to_hbar(xhr))
+        xhr = torch.cat([xt, hprev_reset], dim=1) # mevcut girdi ile filtrelenmiş önceki durumun birleşimi
+        hbar = F.tanh(self.xh_to_hbar(xhr)) # aday yeni gizli durum vektörü
         # her kanalın güncellenip güncellenmeyeceğini belirleyen anahtar kapısını (switch gate) hesapla
-        z = F.sigmoid(self.xh_to_z(xh))
+        z = F.sigmoid(self.xh_to_z(xh)) # [0, 1] aralığında güncelleme kapısı aktivasyonu
         # önceki gizli durumu ve yeni aday gizli durumu harmanla
-        ht = (1 - z) * hprev + z * hbar
+        ht = (1 - z) * hprev + z * hbar # önceki durum ile aday durumun z oranında harmanlanmış güncel gizli durumu
         return ht
 
 class RNN(nn.Module):
@@ -325,41 +325,41 @@ class RNN(nn.Module):
 
     def __init__(self, config, cell_type):
         super().__init__()
-        self.block_size = config.block_size
-        self.vocab_size = config.vocab_size
-        self.start = nn.Parameter(torch.zeros(1, config.n_embd2)) # başlangıç gizli durumu
+        self.block_size = config.block_size # modelin beklediği maksimum dizi uzunluğu
+        self.vocab_size = config.vocab_size # sözlükteki benzersiz token sayısı
+        self.start = nn.Parameter(torch.zeros(1, config.n_embd2)) # dizi başlangıcında (t=0) önceki durum olmadığı için kullanılan öğrenilebilir başlangıç gizli durumu
         self.wte = nn.Embedding(config.vocab_size, config.n_embd) # token gömmeleri tablosu
         if cell_type == 'rnn':
-            self.cell = RNNCell(config)
+            self.cell = RNNCell(config) # standart tanh tabanlı yinelemeli hücre
         elif cell_type == 'gru':
-            self.cell = GRUCell(config)
-        self.lm_head = nn.Linear(config.n_embd2, self.vocab_size)
+            self.cell = GRUCell(config) # kapılı (gated) GRU yinelemeli hücresi
+        self.lm_head = nn.Linear(config.n_embd2, self.vocab_size) # her adımdaki gizli durumu sözlük boyutuna çeviren çıkış katmanı
 
     def get_block_size(self):
         return self.block_size
 
     def forward(self, idx, targets=None):
-        device = idx.device
-        b, t = idx.size()
+        device = idx.device # girdi tensörünün bulunduğu donanım (CPU/GPU)
+        b, t = idx.size() # b: yığın boyutu, t: dizi uzunluğu
 
         # verimlilik için tüm tam sayıları baştan ve tek seferde göm (embed)
-        emb = self.wte(idx) # (b, t, n_embd)
+        emb = self.wte(idx) # tüm dizinin (b, t, n_embd) boyutlu token gömmeleri
 
         # girdiler üzerinde sırayla ilerle ve her adımda RNN durumunu güncelle
-        hprev = self.start.expand((b, -1)) # batch boyutunu genişlet
-        hiddens = []
+        hprev = self.start.expand((b, -1)) # öğrenilebilir başlangıç durumunun batch boyutuna genişletilmiş hali (her adımda güncellenir)
+        hiddens = [] # tüm zaman adımlarında üretilen gizli durumları biriktiren liste
         for i in range(t):
-            xt = emb[:, i, :] # (b, n_embd)
-            ht = self.cell(xt, hprev) # (b, n_embd2)
+            xt = emb[:, i, :] # i'inci zaman adımındaki (b, n_embd) girdi vektörü
+            ht = self.cell(xt, hprev) # i'inci adımda hücreden çıkan (b, n_embd2) gizli durumu
             hprev = ht
             hiddens.append(ht)
 
         # çıktıları çöz (decode)
-        hidden = torch.stack(hiddens, 1) # (b, t, n_embd2)
-        logits = self.lm_head(hidden)
+        hidden = torch.stack(hiddens, 1) # zaman adımlarındaki gizli durumların (b, t, n_embd2) şeklinde birleştirilmiş tensörü
+        logits = self.lm_head(hidden) # her zaman adımı için sonraki token logitleri
 
         # eğer hedefler (targets) verilmişse kaybı (loss) da hesapla
-        loss = None
+        loss = None # hedef verilmediğinde kayıp hesaplanmaz
         if targets is not None:
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
 
@@ -379,12 +379,12 @@ class MLP(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        self.block_size = config.block_size
-        self.vocab_size = config.vocab_size
-        self.wte = nn.Embedding(config.vocab_size + 1, config.n_embd) # token gömmeleri tablosu
+        self.block_size = config.block_size # tahminde bakılacak önceki token pencere uzunluğu
+        self.vocab_size = config.vocab_size # sözlükteki benzersiz token sayısı (<BLANK> tokeni hariç)
+        self.wte = nn.Embedding(config.vocab_size + 1, config.n_embd) # token gömmeleri tablosu (+1, dizi başından önceki <BLANK> tokeni içindir)
         # yukarıdaki satırdaki +1, girdi dizisinin başlangıcından önceki bir token
         # kodlanırken eklenen özel <BLANK> tokeni içindir
-        self.mlp = nn.Sequential(
+        self.mlp = nn.Sequential( # birleştirilmiş pencere gömmelerini alıp sonraki token logitlerine dönüştüren çok katmanlı ağ
             nn.Linear(self.block_size * config.n_embd, config.n_embd2),
             nn.Tanh(),
             nn.Linear(config.n_embd2, self.vocab_size)
@@ -395,8 +395,8 @@ class MLP(nn.Module):
 
     def forward(self, idx, targets=None):
 
-        # önceki 3 kelimenin kelime gömmelerini (word embeddings) topla
-        embs = []
+        # önceki block_size kadar tokenin gömmelerini (embeddings) topla
+        embs = [] # farklı kaydırma adımlarına (geçmiş konumlara) ait gömmeleri biriktiren liste
         for k in range(self.block_size):
             tok_emb = self.wte(idx) # (b, t, n_embd) şeklinde token gömmeleri
             idx = torch.roll(idx, 1, 1)
@@ -404,11 +404,11 @@ class MLP(nn.Module):
             embs.append(tok_emb)
 
         # tüm gömmeleri birbirine ekle (concat) ve bir MLP'den geçir
-        x = torch.cat(embs, -1) # (b, t, n_embd * block_size)
-        logits = self.mlp(x)
+        x = torch.cat(embs, -1) # tüm geçmiş pencere gömmelerinin birleştirilmiş (b, t, n_embd * block_size) tensörü
+        logits = self.mlp(x) # her konum için sonraki tokenin ham tahmin skorları
 
         # eğer hedefler (targets) verilmişse kaybı (loss) da hesapla
-        loss = None
+        loss = None # hedef verilmediğinde kayıp hesaplanmaz
         if targets is not None:
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
 
@@ -425,8 +425,8 @@ class Bigram(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        n = config.vocab_size
-        self.logits = nn.Parameter(torch.zeros((n, n)))
+        n = config.vocab_size # arama tablosu boyutunu belirlemek için sözlük boyutu
+        self.logits = nn.Parameter(torch.zeros((n, n))) # her satırı bir önceki karaktere göre sonraki karakter logitlerini tutan (n, n) öğrenilebilir tablo
 
     def get_block_size(self):
         return 1 # bu model bir sonrakini tahmin etmek için yalnızca bir önceki karaktere ihtiyaç duyar
@@ -434,10 +434,10 @@ class Bigram(nn.Module):
     def forward(self, idx, targets=None):
 
          # 'ileri besleme (forward pass)', haha
-        logits = self.logits[idx]
+        logits = self.logits[idx] # girdi token indekslerini doğrudan arama tablosundan çekerek elde edilen sonraki token logitleri
 
         # eğer hedefler (targets) verilmişse kaybı (loss) da hesapla
-        loss = None
+        loss = None # hedef verilmediğinde kayıp hesaplanmaz
         if targets is not None:
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
 
@@ -453,23 +453,23 @@ def generate(model, idx, max_new_tokens, temperature=1.0, do_sample=False, top_k
     her seferinde tahminleri modele geri besleyerek diziyi max_new_tokens kez tamamlar.
     Bunun için model.eval() çalışma modunda olduğunuzdan emin olmak isteyeceksinizdir.
     """
-    block_size = model.get_block_size()
+    block_size = model.get_block_size() # modelin tek seferde işleyebileceği maksimum bağlam uzunluğu
     for _ in range(max_new_tokens):
         # dizi bağlamı çok uzarsa block_size boyutunda kırpmalıyız
-        idx_cond = idx if idx.size(1) <= block_size else idx[:, -block_size:]
+        idx_cond = idx if idx.size(1) <= block_size else idx[:, -block_size:] # modele verilecek son block_size kadar tokeni içeren koşullandırma dizisi
         # dizideki indeks için logitleri almak üzere modeli ileri besle
         logits, _ = model(idx_cond)
         # son adımdaki logitleri al ve istenen sıcaklığa (temperature) göre ölçekle
-        logits = logits[:, -1, :] / temperature
+        logits = logits[:, -1, :] / temperature # yalnızca son adımın logitleri; sıcaklık ile dağılımın keskinliği ayarlanır
         # isteğe bağlı olarak logitleri yalnızca en iyi k seçenekle sınırla
         if top_k is not None:
-            v, _ = torch.topk(logits, top_k)
+            v, _ = torch.topk(logits, top_k) # en yüksek k logit değerini tutar; düşük olasılıklı tokenları elemek için eşik belirler
             logits[logits < v[:, [-1]]] = -float('Inf')
         # logitleri (normalize edilmiş) olasılıklara dönüştürmek için softmax uygula
-        probs = F.softmax(logits, dim=-1)
+        probs = F.softmax(logits, dim=-1) # her olası sonraki tokenin normalize edilmiş olasılık dağılımı
         # dağılımdan örnekleme yap veya en olası öğeyi seç
         if do_sample:
-            idx_next = torch.multinomial(probs, num_samples=1)
+            idx_next = torch.multinomial(probs, num_samples=1) # olasılık dağılımından rastgele örneklenen bir sonraki token indeksi
         else:
             _, idx_next = torch.topk(probs, k=1, dim=-1)
         # örneklenen indeksi mevcut diziye ekle ve devam et
@@ -479,18 +479,18 @@ def generate(model, idx, max_new_tokens, temperature=1.0, do_sample=False, top_k
 
 def print_samples(num=10):
     """ modelden örnekler üretir ve çözümlenen (decoded) örnekleri düzgün bir şekilde yazdırır """
-    X_init = torch.zeros(num, 1, dtype=torch.long).to(args.device)
-    top_k = args.top_k if args.top_k != -1 else None
-    steps = train_dataset.get_output_length() - 1 # -1 çünkü zaten <START> tokeni (indeks 0) ile başlıyoruz
-    X_samp = generate(model, X_init, steps, top_k=top_k, do_sample=True).to('cpu')
-    train_samples, test_samples, new_samples = [], [], []
+    X_init = torch.zeros(num, 1, dtype=torch.long).to(args.device) # üretimi <START> tokeni (indeks 0) ile başlatan başlangıç tensörü
+    top_k = args.top_k if args.top_k != -1 else None # -1 girilmişse sınırsız (None), aksi halde verilen top-k değeri
+    steps = train_dataset.get_output_length() - 1 # üretilecek maksimum karakter adımı (-1 çünkü zaten <START> tokeni ile başlıyoruz)
+    X_samp = generate(model, X_init, steps, top_k=top_k, do_sample=True).to('cpu') # modelden üretilen ve çözümlenmek üzere CPU'ya alınan token dizileri
+    train_samples, test_samples, new_samples = [], [], [] # üretilen kelimeleri eğitimde görülen, testte görülen ve tamamen yeni olarak gruplayan listeler
     for i in range(X_samp.size(0)):
         # örneklenen tam sayıların i'inci satırını python listesi olarak al
-        row = X_samp[i, 1:].tolist() # not: baştaki <START> tokenini kırpmamız gerekiyor
+        row = X_samp[i, 1:].tolist() # i'inci örneğin baştaki <START> tokeni atılmış tam sayı listesi
         # 0 tokeni <STOP> tokenidir, bu yüzden çıktı dizisini o noktada kırpıyoruz
-        crop_index = row.index(0) if 0 in row else len(row)
+        crop_index = row.index(0) if 0 in row else len(row) # ilk <STOP> tokeninin (0) bulunduğu konum; kelimeyi bitiş noktasında kesmek için
         row = row[:crop_index]
-        word_samp = train_dataset.decode(row)
+        word_samp = train_dataset.decode(row) # tam sayı indekslerinden okunabilir metne çözümlenmiş (decoded) örnek kelime
         # daha önce gördüğümüz ve görmediğimiz örnekleri ayrı ayrı takip et
         if train_dataset.contains(word_samp):
             train_samples.append(word_samp)
@@ -508,16 +508,16 @@ def print_samples(num=10):
 @torch.inference_mode()
 def evaluate(model, dataset, batch_size=50, max_batches=None):
     model.eval()
-    loader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=0)
-    losses = []
+    loader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=0) # değerlendirme veri setini yığınlar halinde sunan veri yükleyici
+    losses = [] # değerlendirilen her yığının kayıp değerini toplayan liste
     for i, batch in enumerate(loader):
         batch = [t.to(args.device) for t in batch]
-        X, Y = batch
-        logits, loss = model(X, Y)
+        X, Y = batch # yığından ayrılan girdi (X) ve hedef (Y) tensörleri
+        logits, loss = model(X, Y) # modelin tahmin logitleri ve hesaplanan çapraz entropi kaybı
         losses.append(loss.item())
         if max_batches is not None and i >= max_batches:
             break
-    mean_loss = torch.tensor(losses).mean().item()
+    mean_loss = torch.tensor(losses).mean().item() # tüm değerlendirme yığınları üzerindeki ortalama kayıp değeri
     model.train() # modeli tekrar eğitim moduna sıfırla
     return mean_loss
 
@@ -533,11 +533,11 @@ class CharDataset(Dataset):
     """
 
     def __init__(self, words, chars, max_word_length):
-        self.words = words
-        self.chars = chars
-        self.max_word_length = max_word_length
-        self.stoi = {ch:i+1 for i,ch in enumerate(chars)}
-        self.itos = {i:s for s,i in self.stoi.items()} # ters eşleme (inverse mapping)
+        self.words = words # veri setindeki kelimelerin listesi
+        self.chars = chars # sözlükte yer alan tüm benzersiz karakterlerin sıralı listesi
+        self.max_word_length = max_word_length # veri setindeki en uzun kelimenin uzunluğu (tensör sabit boyutunu belirler)
+        self.stoi = {ch:i+1 for i,ch in enumerate(chars)} # karakterden tam sayı indeksine eşleme sözlüğü (0 özel <START>/<STOP> tokeni için ayrıldığından 1'den başlar)
+        self.itos = {i:s for s,i in self.stoi.items()} # tam sayı indeksinden karaktere ters eşleme (decode) sözlüğü
 
     def __len__(self):
         return len(self.words)
@@ -552,18 +552,18 @@ class CharDataset(Dataset):
         return self.max_word_length + 1 # <START> tokeni ve ardından kelimeler
 
     def encode(self, word):
-        ix = torch.tensor([self.stoi[w] for w in word], dtype=torch.long)
+        ix = torch.tensor([self.stoi[w] for w in word], dtype=torch.long) # kelimedeki her karakterin stoi sözlüğüyle tam sayı indeksine çevrilmiş tensörü
         return ix
 
     def decode(self, ix):
-        word = ''.join(self.itos[i] for i in ix)
+        word = ''.join(self.itos[i] for i in ix) # indeks dizisinin itos sözlüğüyle tekrar metne dönüştürülmüş hali
         return word
 
     def __getitem__(self, idx):
-        word = self.words[idx]
-        ix = self.encode(word)
-        x = torch.zeros(self.max_word_length + 1, dtype=torch.long)
-        y = torch.zeros(self.max_word_length + 1, dtype=torch.long)
+        word = self.words[idx] # idx konumundaki ham kelime
+        ix = self.encode(word) # kelimenin kodlanmış karakter indeksleri tensörü
+        x = torch.zeros(self.max_word_length + 1, dtype=torch.long) # başta <START> (0), ardından kelime ve sonda 0 dolgusu tutan girdi tensörü
+        y = torch.zeros(self.max_word_length + 1, dtype=torch.long) # kelime karakterleri, ardından <STOP> (0) ve dolgu yerlerinde -1 maskesi tutan hedef tensörü
         x[1:1+len(ix)] = ix
         y[:len(ix)] = ix
         y[len(ix)+1:] = -1 # -1 indeksi etkin olmayan konumlardaki kaybı maskeleyecektir
@@ -573,12 +573,12 @@ def create_datasets(input_file):
 
     # girdi metin dosyasının ön işlenmesi
     with open(input_file, 'r') as f:
-        data = f.read()
-    words = data.splitlines()
+        data = f.read() # girdi metin dosyasının tüm ham içeriği
+    words = data.splitlines() # satırlara ayrılmış, boşlukları temizlenmiş ve boş satırları elenmiş kelime listesi
     words = [w.strip() for w in words] # baştaki veya sondaki boşlukları temizle
     words = [w for w in words if w] # boş dizeleri temizle
-    chars = sorted(list(set(''.join(words)))) # tüm olası karakterler
-    max_word_length = max(len(w) for w in words)
+    chars = sorted(list(set(''.join(words)))) # veri setinde geçen tüm benzersiz karakterlerin sıralı listesi
+    max_word_length = max(len(w) for w in words) # veri setindeki en uzun kelimenin karakter sayısı
     print(f"veri setindeki örnek sayısı: {len(words)}")
     print(f"maksimum kelime uzunluğu: {max_word_length}")
     print(f"sözlükteki benzersiz karakter sayısı: {len(chars)}")
@@ -586,15 +586,15 @@ def create_datasets(input_file):
     print(''.join(chars))
 
     # girdi verisini eğitim ve test seti olarak ikiye böl
-    test_set_size = min(1000, int(len(words) * 0.1)) # eğitim setinin %10'u veya en fazla 1000 örnek
-    rp = torch.randperm(len(words)).tolist()
-    train_words = [words[i] for i in rp[:-test_set_size]]
-    test_words = [words[i] for i in rp[-test_set_size:]]
+    test_set_size = min(1000, int(len(words) * 0.1)) # test setine ayrılacak örnek sayısı (toplamın %10'u veya en fazla 1000)
+    rp = torch.randperm(len(words)).tolist() # veri setini rastgele karıştırmak için oluşturulan indeks permütasyonu
+    train_words = [words[i] for i in rp[:-test_set_size]] # eğitim seti için ayrılan kelimeler
+    test_words = [words[i] for i in rp[-test_set_size:]] # test/değerlendirme seti için ayrılan kelimeler
     print(f"veri seti {len(train_words)} eğitim örneği ve {len(test_words)} test örneği olarak bölündü")
 
     # dataset nesnelerine sar
-    train_dataset = CharDataset(train_words, chars, max_word_length)
-    test_dataset = CharDataset(test_words, chars, max_word_length)
+    train_dataset = CharDataset(train_words, chars, max_word_length) # eğitim kelimelerini saran CharDataset örneği
+    test_dataset = CharDataset(test_words, chars, max_word_length) # test kelimelerini saran CharDataset örneği
 
     return train_dataset, test_dataset
 
@@ -605,13 +605,13 @@ class InfiniteDataLoader:
     """
 
     def __init__(self, dataset, **kwargs):
-        train_sampler = torch.utils.data.RandomSampler(dataset, replacement=True, num_samples=int(1e10))
-        self.train_loader = DataLoader(dataset, sampler=train_sampler, **kwargs)
-        self.data_iter = iter(self.train_loader)
+        train_sampler = torch.utils.data.RandomSampler(dataset, replacement=True, num_samples=int(1e10)) # yerine koymalı çok büyük örnekleme ile sonsuz akış sağlayan örnekleyici
+        self.train_loader = DataLoader(dataset, sampler=train_sampler, **kwargs) # örnekleyici üzerinden yığınlar üreten PyTorch DataLoader
+        self.data_iter = iter(self.train_loader) # yığınları tek tek çekmek için tutulan yineleyici (iterator)
 
     def next(self):
         try:
-            batch = next(self.data_iter)
+            batch = next(self.data_iter) # veri yükleyiciden çekilen sıradaki eğitim yığını
         except StopIteration: # bu teknik olarak yalnızca 1e10 örnekten sonra gerçekleşir... (yani neredeyse hiçbir zaman)
             self.data_iter = iter(self.train_loader)
             batch = next(self.data_iter)
@@ -621,7 +621,7 @@ class InfiniteDataLoader:
 if __name__ == '__main__':
 
     # komut satırı argümanlarını ayrıştır
-    parser = argparse.ArgumentParser(description="Make More")
+    parser = argparse.ArgumentParser(description="Make More") # komut satırı seçeneklerini ve hiperparametreleri tanımlayan ayrıştırıcı
     # sistem/girdi/çıktı
     parser.add_argument('--input-file', '-i', type=str, default='names.txt', help="her satırda bir öğe bulunan girdi dosyası")
     parser.add_argument('--work-dir', '-o', type=str, default='out', help="çıktı çalışma dizini")
@@ -643,27 +643,27 @@ if __name__ == '__main__':
     parser.add_argument('--batch-size', '-b', type=int, default=32, help="optimizasyon sırasındaki yığın (batch) boyutu")
     parser.add_argument('--learning-rate', '-l', type=float, default=5e-4, help="öğrenme oranı (learning rate)")
     parser.add_argument('--weight-decay', '-w', type=float, default=0.01, help="ağırlık sönümlemesi (weight decay)")
-    args = parser.parse_args()
+    args = parser.parse_args() # ayrıştırılan tüm komut satırı parametrelerini tutan nesne
     print(vars(args))
 
     # sistem başlangıç ayarları
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     os.makedirs(args.work_dir, exist_ok=True)
-    writer = SummaryWriter(log_dir=args.work_dir)
+    writer = SummaryWriter(log_dir=args.work_dir) # eğitim ve test kayıp metriklerini TensorBoard'a yazan kaydedici
 
     # veri setlerini başlat
-    train_dataset, test_dataset = create_datasets(args.input_file)
-    vocab_size = train_dataset.get_vocab_size()
-    block_size = train_dataset.get_output_length()
+    train_dataset, test_dataset = create_datasets(args.input_file) # eğitim ve test için hazırlanan veri seti nesneleri
+    vocab_size = train_dataset.get_vocab_size() # veri setinden çıkarılan toplam sözlük boyutu (<START>/<STOP> dahil)
+    block_size = train_dataset.get_output_length() # veri setinden çıkarılan maksimum dizi/blok uzunluğu
     print(f"veri seti tarafından belirlenen değerler: {vocab_size=}, {block_size=}")
 
     # modeli başlat
-    config = ModelConfig(vocab_size=vocab_size, block_size=block_size,
+    config = ModelConfig(vocab_size=vocab_size, block_size=block_size, # tüm hiperparametreleri modele aktaran yapılandırma nesnesi
                        n_layer=args.n_layer, n_head=args.n_head,
                        n_embd=args.n_embd, n_embd2=args.n_embd2)
     if args.type == 'transformer':
-        model = Transformer(config)
+        model = Transformer(config) # --type seçimine göre oluşturulan dil modeli örneği
     elif args.type == 'bigram':
         model = Bigram(config)
     elif args.type == 'mlp':
@@ -686,25 +686,25 @@ if __name__ == '__main__':
         sys.exit()
 
     # optimize ediciyi başlat
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay, betas=(0.9, 0.99), eps=1e-8)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay, betas=(0.9, 0.99), eps=1e-8) # ağırlık sönümlemeli AdamW optimize edicisi
 
     # veri yükleyiciyi (dataloader) başlat
-    batch_loader = InfiniteDataLoader(train_dataset, batch_size=args.batch_size, pin_memory=True, num_workers=args.num_workers)
+    batch_loader = InfiniteDataLoader(train_dataset, batch_size=args.batch_size, pin_memory=True, num_workers=args.num_workers) # eğitim döngüsüne kesintisiz yığın sağlayan veri yükleyici
 
     # eğitim döngüsü
-    best_loss = None
-    step = 0
+    best_loss = None # şimdiye kadar gözlemlenen en düşük test kaybı (yalnızca model iyileştiğinde kaydetmek için)
+    step = 0 # tamamlanan toplam optimizasyon adımı sayacı
     while True:
 
-        t0 = time.time()
+        t0 = time.time() # adımın başlangıç zaman damgası (iterasyon süresini ölçmek için)
 
         # sonraki yığını (batch) al, cihaza gönder ve girdi ile hedef olarak ayır
-        batch = batch_loader.next()
+        batch = batch_loader.next() # eğitim için çekilen bir sonraki veri yığını
         batch = [t.to(args.device) for t in batch]
-        X, Y = batch
+        X, Y = batch # model girdisi (X) ve beklenen hedef tokenlar (Y)
 
         # modele besle
-        logits, loss = model(X, Y)
+        logits, loss = model(X, Y) # ileri besleme sonucu elde edilen tahmin logitleri ve kayıp değeri
 
         # gradyanı hesapla, ağırlıkları güncelle
         model.zero_grad(set_to_none=True)
@@ -714,7 +714,7 @@ if __name__ == '__main__':
         # GPU üzerindeki tüm CUDA işlemlerinin bitmesini bekle, ardından geçen iterasyon süresini hesapla
         if args.device.startswith('cuda'):
             torch.cuda.synchronize()
-        t1 = time.time()
+        t1 = time.time() # adımın bitiş zaman damgası
 
         # günlükleme (logging)
         if step % 10 == 0:
@@ -722,15 +722,15 @@ if __name__ == '__main__':
 
         # modeli değerlendir
         if step > 0 and step % 500 == 0:
-            train_loss = evaluate(model, train_dataset, batch_size=100, max_batches=10)
-            test_loss  = evaluate(model, test_dataset,  batch_size=100, max_batches=10)
+            train_loss = evaluate(model, train_dataset, batch_size=100, max_batches=10) # eğitim setinden örneklenen ortalama kayıp
+            test_loss  = evaluate(model, test_dataset,  batch_size=100, max_batches=10) # test setinden örneklenen ortalama kayıp
             writer.add_scalar("Loss/train", train_loss, step)
             writer.add_scalar("Loss/test", test_loss, step)
             writer.flush()
             print(f"adım {step} eğitim kaybı: {train_loss} test kaybı: {test_loss}")
             # iyileşme varsa modeli diske kaydet
             if best_loss is None or test_loss < best_loss:
-                out_path = os.path.join(args.work_dir, "model.pt")
+                out_path = os.path.join(args.work_dir, "model.pt") # en iyi model ağırlıklarının kaydedileceği dosya yolu
                 print(f"test kaybı {test_loss} şu ana kadarki en iyisi, model {out_path} konumuna kaydediliyor")
                 torch.save(model.state_dict(), out_path)
                 best_loss = test_loss
