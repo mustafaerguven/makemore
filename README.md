@@ -1,23 +1,22 @@
-
 # makemore
 
-makemore takes one text file as input, where each line is assumed to be one training thing, and generates more things like it. Under the hood, it is an autoregressive character-level language model, with a wide choice of models from bigrams all the way to a Transformer (exactly as seen in GPT). For example, we can feed it a database of names, and makemore will generate cool baby name ideas that all sound name-like, but are not already existing names. Or if we feed it a database of company names then we can generate new ideas for a name of a company. Or we can just feed it valid scrabble words and generate english-like babble.
+makemore, her satırın tek bir eğitim örneği olarak kabul edildiği bir metin dosyasını girdi olarak alır ve buna benzer daha fazla örnek üretir. Arka planda, bigramlardan Transformer'a (tam olarak GPT'de görüldüğü gibi) kadar geniş bir model yelpazesi sunan otoregresif, karakter düzeyinde bir dil modelidir. Örneğin, ona bir isim veritabanı verebiliriz; makemore, kulağa isim gibi gelen ancak mevcut isimler arasında yer almayan harika bebek ismi fikirleri üretecektir. Ya da bir şirket isimleri veritabanı verirsek yeni şirket ismi fikirleri üretebiliriz. Veya geçerli Scrabble kelimelerini verip İngilizce benzeri kelimeler türetebiliriz.
 
-This is not meant to be too heavyweight library with a billion switches and knobs. It is one hackable file, and is mostly intended for educational purposes. [PyTorch](https://pytorch.org) is the only requirement.
+Bu projenin amacı milyarlarca anahtar ve ayara sahip hantal bir kütüphane olmak değildir. Kolayca kurcalanabilir tek bir dosyadan oluşur ve çoğunlukla eğitim amaçlıdır. Tek gereksinim [PyTorch](https://pytorch.org)'tur.
 
-Current implementation follows a few key papers:
+Mevcut uygulama birkaç temel makaleyi takip etmektedir:
 
-- Bigram (one character predicts the next one with a lookup table of counts)
-- MLP, following [Bengio et al. 2003](https://www.jmlr.org/papers/volume3/bengio03a/bengio03a.pdf)
-- CNN, following [DeepMind WaveNet 2016](https://arxiv.org/abs/1609.03499) (in progress...)
-- RNN, following [Mikolov et al. 2010](https://www.fit.vutbr.cz/research/groups/speech/publi/2010/mikolov_interspeech2010_IS100722.pdf)
-- LSTM, following [Graves et al. 2014](https://arxiv.org/abs/1308.0850)
-- GRU, following [Kyunghyun Cho et al. 2014](https://arxiv.org/abs/1409.1259)
-- Transformer, following [Vaswani et al. 2017](https://arxiv.org/abs/1706.03762)
+- Bigram (bir karakter, sayımlardan oluşan bir arama tablosu ile bir sonraki karakteri tahmin eder)
+- MLP, [Bengio et al. 2003](https://www.jmlr.org/papers/volume3/bengio03a/bengio03a.pdf) çalışmasını takip eder
+- CNN, [DeepMind WaveNet 2016](https://arxiv.org/abs/1609.03499) çalışmasını takip eder (geliştirme aşamasında...)
+- RNN, [Mikolov et al. 2010](https://www.fit.vutbr.cz/research/groups/speech/publi/2010/mikolov_interspeech2010_IS100722.pdf) çalışmasını takip eder
+- LSTM, [Graves et al. 2014](https://arxiv.org/abs/1308.0850) çalışmasını takip eder
+- GRU, [Kyunghyun Cho et al. 2014](https://arxiv.org/abs/1409.1259) çalışmasını takip eder
+- Transformer, [Vaswani et al. 2017](https://arxiv.org/abs/1706.03762) çalışmasını takip eder
 
-### Usage
+### Kullanım
 
-The included `names.txt` dataset, as an example, has the most common 32K names takes from [ssa.gov](https://www.ssa.gov/oact/babynames/) for the year 2018. It looks like:
+Örnek olarak dahil edilen `names.txt` veri seti, [ssa.gov](https://www.ssa.gov/oact/babynames/) üzerinden 2018 yılı için alınan en yaygın 32 bin ismi içerir. Şu şekilde görünür:
 
 ```
 emma
@@ -29,19 +28,19 @@ charlotte
 ...
 ```
 
-Let's point the script at it:
+Betiği bu veri setiyle çalıştıralım:
 
 ```bash
 $ python makemore.py -i names.txt -o names
 ```
 
-Training progress and logs and model will all be saved to the working directory `names`. The default model is a super tiny 200K param transformer; Many more training configurations are available - see the argparse and read the code. Training does not require any special hardware, it runs on my Macbook Air and will run on anything else, but if you have a GPU then training will fly faster. As training progresses the script will print some samples throughout. However, if you'd like to sample manually, you can use the `--sample-only` flag, e.g. in a separate terminal do:
+Eğitim ilerlemesi, günlükler (loglar) ve modelin tamamı `names` çalışma dizinine kaydedilecektir. Varsayılan model, 200 bin parametreli süper küçük bir Transformer'dır; daha pek çok eğitim yapılandırması mevcuttur — argparse seçeneklerine bakın ve kodu inceleyin. Eğitim özel bir donanım gerektirmez; MacBook Air'imde çalışır ve başka herhangi bir cihazda da çalışacaktır, ancak bir GPU'nuz varsa eğitim çok daha hızlı ilerler. Eğitim devam ederken betik ara ara bazı örnekler yazdıracaktır. Ancak manuel olarak örnek üretmek isterseniz `--sample-only` bayrağını kullanabilirsiniz; örneğin ayrı bir terminalde şunu çalıştırın:
 
 ```bash
 $ python makemore.py -i names.txt -o names --sample-only
 ```
 
-This will load the best model so far and print more samples on demand. Here are some unique baby names that get eventually generated from current default settings (test logprob of ~1.92, though much lower logprobs are achievable with some hyperparameter tuning):
+Bu komut, o ana kadarki en iyi modeli yükleyecek ve istendiğinde daha fazla örnek yazdıracaktır. Mevcut varsayılan ayarlarla eninde sonunda üretilen benzersiz bebek isimlerinden bazıları şunlardır (yaklaşık ~1.92 test log olasılığı ile; ancak biraz hiperparametre ayarı ile çok daha düşük log olasılıklarına ulaşılabilir):
 
 ```
 dontell
@@ -74,8 +73,8 @@ ebokun
 lucianno
 ```
 
-Have fun!
+İyi eğlenceler!
 
-### License
+### Lisans
 
 MIT
